@@ -127,8 +127,15 @@ def bridge_request(method, path, body=None):
         die(f"Bridge request failed: {e}")
 
 def send_through_proxy(method, url, headers=None, body=None, case_id=None,
-                       expect=None, insecure=False, timeout=REQUEST_TIMEOUT):
-    """Send an HTTP request through Burp's proxy listener."""
+                       expect=None, insecure=False, timeout=REQUEST_TIMEOUT,
+                       http_version="1.1"):
+    """Send an HTTP request through Burp's proxy listener.
+
+    http_version: "1.1" (default) or "1.0". Some targets reset HTTP/1.1 on
+    sight (e.g. an iptables string-match filter); "1.0" emits a real
+    'HTTP/1.0' request line so those requests survive and still land in
+    Burp's Proxy History.
+    """
     if headers is None:
         headers = {}
     if case_id:
@@ -144,21 +151,25 @@ def send_through_proxy(method, url, headers=None, body=None, case_id=None,
     if parsed.query:
         path += "?" + parsed.query
 
-    proxy_conn_class = HTTPSConnection if is_https else HTTPConnection
-
     try:
-        conn = HTTPConnection(PROXY_HOST, PROXY_PORT, timeout=timeout)
-        conn.set_tunnel(host, port) if is_https else None
-
         if is_https:
+            # CONNECT-tunnel through Burp, then speak TLS to the target.
             conn = HTTPSConnection(
                 PROXY_HOST, PROXY_PORT, timeout=timeout,
                 context=_make_ssl_context(insecure)
             )
             conn.set_tunnel(host, port)
-            full_path = path
+            full_path = path          # origin-form inside the tunnel
         else:
+            # Plain HTTP: hand Burp an absolute-form request line.
+            conn = HTTPConnection(PROXY_HOST, PROXY_PORT, timeout=timeout)
             full_path = url
+
+        # Request-line version control. http.client defaults to HTTP/1.1;
+        # override the instance to emit a real "HTTP/1.0" request line.
+        if str(http_version) == "1.0":
+            conn._http_vsn = 10
+            conn._http_vsn_str = "HTTP/1.0"
 
         if "Host" not in headers:
             headers["Host"] = host if port in (80, 443) else f"{host}:{port}"
@@ -179,6 +190,7 @@ def send_through_proxy(method, url, headers=None, body=None, case_id=None,
             "body": resp_body,
             "length": len(resp_body),
             "elapsed": round(elapsed, 3),
+            "httpVersion": str(http_version),
         }
     except Exception as e:
         return {"error": str(e)}
@@ -248,8 +260,12 @@ def color_highlight(name):
     c = COLOR_MAP.get(name, "")
     return f"{c}{name}{C.RESET}" if c else name
 
-def build_raw_request(method, url, headers=None, body=None):
-    """Build a raw HTTP request string for the Repeater endpoint."""
+def build_raw_request(method, url, headers=None, body=None, http_version="1.1"):
+    """Build a raw HTTP request string for the Repeater endpoint.
+
+    http_version controls the request-line version ("1.1" or "1.0"); stage as
+    "1.0" for targets that reset HTTP/1.1, so the tab fires cleanly on Send.
+    """
     parsed = urllib.parse.urlparse(url)
     host = parsed.hostname
     port = parsed.port
@@ -261,7 +277,7 @@ def build_raw_request(method, url, headers=None, body=None):
     if port and port not in (80, 443):
         host_header = f"{host}:{port}"
 
-    lines = [f"{method} {path} HTTP/1.1", f"Host: {host_header}"]
+    lines = [f"{method} {path} HTTP/{http_version}", f"Host: {host_header}"]
     if headers:
         for k, v in headers.items():
             if k.lower() != "host":
@@ -444,10 +460,13 @@ def cmd_send(args):
     if args.expect:
         expect = [int(x.strip()) for x in args.expect.split(",")]
 
+    http_version = "1.0" if args.http10 else "1.1"
+
     if args.dry_run:
         print(f"{C.BOLD}[DRY RUN] Would send:{C.RESET}")
         print(f"  Method:  {args.method}")
         print(f"  URL:     {args.url}")
+        print(f"  Version: HTTP/{http_version}")
         print(f"  Case:    {args.case or '(none)'}")
         print(f"  Expect:  {expect or '[200]'}")
         print(f"  Headers: {headers}")
@@ -458,7 +477,7 @@ def cmd_send(args):
         args.method, args.url,
         headers=headers, body=args.body,
         case_id=args.case, expect=expect,
-        insecure=args.insecure
+        insecure=args.insecure, http_version=http_version
     )
 
     if args.json:
@@ -494,6 +513,7 @@ def cmd_batch(args):
     requests = batch.get("requests", [])
     concurrency = min(args.concurrency, 20)
     desc = batch.get("description", "")
+    default_version = "1.0" if args.http10 else str(batch.get("http_version", "1.1"))
 
     if args.dry_run:
         print(f"{C.BOLD}[DRY RUN] Batch: {desc}{C.RESET}")
@@ -501,6 +521,7 @@ def cmd_batch(args):
         print(f"  Requests:    {len(requests)}")
         print(f"  Concurrency: {concurrency}")
         print(f"  Expect:      {expect}")
+        print(f"  Version:     HTTP/{default_version} (per-request overridable)")
         for i, r in enumerate(requests):
             label = r.get("label", f"req-{i}")
             print(f"  [{i}] {r['method']} {truncate(r['url'], 70)} ({label})")
@@ -517,12 +538,13 @@ def cmd_batch(args):
         label = r.get("label", f"req-{idx}")
         req_expect = r.get("expect", expect)
         headers = r.get("headers", {})
+        req_version = str(r.get("http_version", default_version))
         per_case = f"{case_id}:{label}" if label else case_id
         res = send_through_proxy(
             r["method"], r["url"],
             headers=headers, body=r.get("body"),
             case_id=per_case, expect=req_expect,
-            insecure=args.insecure
+            insecure=args.insecure, http_version=req_version
         )
         res["label"] = label
         res["index"] = idx
@@ -605,6 +627,8 @@ def cmd_repeater(args):
             k, _, v = h.partition(":")
             headers[k.strip()] = v.strip()
 
+    ver = "1.0" if args.http10 else "1.1"
+
     if args.index is not None:
         if args.dry_run:
             print(f"{C.BOLD}[DRY RUN] Would stage Repeater tab from history index {args.index}{C.RESET}")
@@ -616,7 +640,8 @@ def cmd_repeater(args):
         if args.send:
             hist_item = bridge_request("GET", f"/history/{args.index}")
             if hist_item.get("url"):
-                send_through_proxy("GET", hist_item["url"], case_id=args.tab, insecure=args.insecure)
+                send_through_proxy("GET", hist_item["url"], case_id=args.tab,
+                                   insecure=args.insecure, http_version=ver)
 
     elif args.spec:
         with open(args.spec) as f:
@@ -625,7 +650,8 @@ def cmd_repeater(args):
         url = spec.get("url", "")
         spec_headers = spec.get("headers", {})
         spec_body = spec.get("body")
-        raw = build_raw_request(method, url, spec_headers, spec_body)
+        spec_version = "1.0" if args.http10 else str(spec.get("http_version", "1.1"))
+        raw = build_raw_request(method, url, spec_headers, spec_body, http_version=spec_version)
 
         if args.dry_run:
             print(f"{C.BOLD}[DRY RUN] Would stage Repeater tab from spec file{C.RESET}")
@@ -636,12 +662,13 @@ def cmd_repeater(args):
             return
 
         if args.send:
-            send_through_proxy(method, url, headers=spec_headers, body=spec_body, case_id=args.tab, insecure=args.insecure)
+            send_through_proxy(method, url, headers=spec_headers, body=spec_body,
+                               case_id=args.tab, insecure=args.insecure, http_version=spec_version)
 
         body = {"request": base64.b64encode(raw.encode()).decode(), "tabName": args.tab, "url": url}
 
     elif args.method and args.url:
-        raw = build_raw_request(args.method, args.url, headers, args.body)
+        raw = build_raw_request(args.method, args.url, headers, args.body, http_version=ver)
 
         if args.dry_run:
             print(f"{C.BOLD}[DRY RUN] Would stage Repeater tab{C.RESET}")
@@ -652,7 +679,8 @@ def cmd_repeater(args):
             return
 
         if args.send:
-            send_through_proxy(args.method, args.url, headers=headers, body=args.body, case_id=args.tab, insecure=args.insecure)
+            send_through_proxy(args.method, args.url, headers=headers, body=args.body,
+                               case_id=args.tab, insecure=args.insecure, http_version=ver)
 
         body = {"request": base64.b64encode(raw.encode()).decode(), "tabName": args.tab, "url": args.url}
     else:
@@ -710,6 +738,7 @@ def cmd_repeater_load(args):
     base_url = apidoc.get("base_url", "").rstrip("/")
     default_headers = apidoc.get("default_headers", {})
     endpoints = apidoc.get("endpoints", [])
+    default_version = "1.0" if args.http10 else str(apidoc.get("http_version", "1.1"))
 
     if not endpoints:
         die("No endpoints in apidoc file")
@@ -728,6 +757,7 @@ def cmd_repeater_load(args):
         ep_headers = {**default_headers, **ep.get("headers", {})}
         body = ep.get("body")
         expect = ep.get("expect")
+        ep_version = str(ep.get("http_version", default_version))
 
         # Handle duplicate names
         if name in seen_names:
@@ -745,7 +775,7 @@ def cmd_repeater_load(args):
         results.append({
             "name": name, "method": method, "path": path,
             "url": url, "headers": ep_headers, "body": body,
-            "expect": expect,
+            "expect": expect, "http_version": ep_version,
         })
 
     if args.dry_run:
@@ -763,13 +793,14 @@ def cmd_repeater_load(args):
                 r["method"], r["url"],
                 headers=r["headers"], body=r["body"],
                 case_id=r["name"], expect=r["expect"],
-                insecure=args.insecure
+                insecure=args.insecure, http_version=r["http_version"]
             )
             status = res.get("status", "ERR")
         else:
             status = "-"
 
-        raw = build_raw_request(r["method"], r["url"], r["headers"], r["body"])
+        raw = build_raw_request(r["method"], r["url"], r["headers"], r["body"],
+                                http_version=r["http_version"])
         data = bridge_request("POST", "/repeater", {
             "request": base64.b64encode(raw.encode()).decode(),
             "tabName": r["name"],
@@ -1039,6 +1070,7 @@ def build_parser():
     p.add_argument("--body", "-d", help="Request body")
     p.add_argument("--case", help="Test case ID (sets X-BB-Case header)")
     p.add_argument("--expect", help="Expected status codes, comma-separated (default: 200)")
+    p.add_argument("--http10", action="store_true", help="Send as HTTP/1.0 (for targets that reset HTTP/1.1)")
     p.add_argument("--dry-run", action="store_true", help="Print what would be sent without sending")
 
     # batch
@@ -1049,6 +1081,7 @@ def build_parser():
     p.add_argument("--case", help="Override case ID from file")
     p.add_argument("--concurrency", "-c", type=int, default=5, help="Max concurrent requests (default: 5, max: 20)")
     p.add_argument("--full", action="store_true", help="Show full response bodies")
+    p.add_argument("--http10", action="store_true", help="Send all as HTTP/1.0 (overrides file; per-request 'http_version' still wins)")
     p.add_argument("--dry-run", action="store_true", help="Print plan without sending")
 
     # annotate
@@ -1072,6 +1105,7 @@ def build_parser():
     p.add_argument("--body", "-d", help="Request body")
     p.add_argument("--tab", required=True, help="Repeater tab name")
     p.add_argument("--send", action="store_true", help="Also send through proxy (generates traffic)")
+    p.add_argument("--http10", action="store_true", help="Stage/send as HTTP/1.0 (for targets that reset HTTP/1.1)")
     p.add_argument("--dry-run", action="store_true", help="Print without staging")
 
     # repeater-load
@@ -1081,6 +1115,7 @@ def build_parser():
     p.add_argument("file", nargs="?", help="API doc JSON file")
     p.add_argument("--send", action="store_true", help="Also send each request through proxy")
     p.add_argument("--template", action="store_true", help="Generate a template apidoc.json")
+    p.add_argument("--http10", action="store_true", help="Stage/send all as HTTP/1.0 (per-endpoint 'http_version' still wins)")
     p.add_argument("--dry-run", action="store_true", help="Print plan without staging")
 
     # organizer

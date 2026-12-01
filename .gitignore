@@ -14,3 +14,7 @@ __pycache__/
 .idea/
 *.iml
 .vscode/
+
+# never commit Burp project files (client capture data)
+*.burp
+*.burp.backup
